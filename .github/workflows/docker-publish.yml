@@ -1,0 +1,120 @@
+name: Build and publish Laravel Go
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-laravel-go-publish
+  cancel-in-progress: false
+
+env:
+  IMAGE: bezuidenhout/laravel-go
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_builds: ${{ steps.plan.outputs.has_builds }}
+      latest_tag: ${{ steps.plan.outputs.latest_tag }}
+      promote: ${{ steps.plan.outputs.promote }}
+      preserve_legacy: ${{ steps.plan.outputs.preserve_legacy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test release planner
+        run: python3 -B -m unittest discover -s scripts -v
+      - name: Check upstream and existing Docker Hub versions
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_plan.py
+
+      - name: Log in to Docker Hub to preserve existing image
+        if: steps.plan.outputs.preserve_legacy == 'true'
+        uses: docker/login-action@v4
+        with:
+          username: bezuidenhout
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Preserve the previous unversioned latest image
+        if: steps.plan.outputs.preserve_legacy == 'true'
+        run: docker buildx imagetools create --tag "$IMAGE:legacy-before-ci" "$IMAGE:latest"
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.has_builds == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v4
+        with:
+          username: bezuidenhout
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Build local smoke-test image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: laravel-go:ci
+          build-args: |
+            GO_IMAGE=golang:${{ matrix.go }}-trixie
+            GO_VERSION=${{ matrix.go }}
+            LARAVEL_VERSION=${{ matrix.framework }}
+            LARAVEL_SKELETON_TAG=${{ matrix.skeleton }}
+      - name: Verify new application and pinned framework
+        env:
+          EXPECTED_GO: ${{ matrix.go }}
+          EXPECTED_LARAVEL: ${{ matrix.framework }}
+        run: |
+          docker run --rm \
+            -e EXPECTED_GO -e EXPECTED_LARAVEL \
+            laravel-go:ci bash -ec '
+              go version | grep -F "go version go$EXPECTED_GO "
+              laravel --version
+              test "$(go list -m -f "{{.Version}}" go.laravel.com)" = "v$EXPECTED_LARAVEL"
+              go build -mod=readonly ./...
+            '
+      - name: Build and publish immutable version tag (AMD64 and ARM64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ matrix.tag }}
+          build-args: |
+            GO_IMAGE=golang:${{ matrix.go }}-trixie
+            GO_VERSION=${{ matrix.go }}
+            LARAVEL_VERSION=${{ matrix.framework }}
+            LARAVEL_SKELETON_TAG=${{ matrix.skeleton }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/mbezuidenhout/docker-laravel-go
+            org.opencontainers.image.version=${{ matrix.tag }}
+
+  latest:
+    needs: [discover, build]
+    if: always() && needs.discover.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') && needs.discover.outputs.promote == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          username: bezuidenhout
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Promote newest tested image to latest
+        env:
+          VERSION_TAG: ${{ needs.discover.outputs.latest_tag }}
+        run: docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE:$VERSION_TAG"
