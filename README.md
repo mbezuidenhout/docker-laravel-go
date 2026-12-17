@@ -33,7 +33,7 @@ services:
       APP_DEBUG: "true"
       APP_KEY: ${APP_KEY:?Set APP_KEY in .env}
       APP_URL: http://localhost:8000
-      DATABASE_URL: postgres://laravel:development-password@db:5432/laravel
+      DATABASE_URL: postgres://${DB_USERNAME}:${DB_PASSWORD}@db:5432/${DB_DATABASE}
       REDIS_URL: redis://cache:6379
       SERVER_HOST: 0.0.0.0
       SERVER_PORT: 8000
@@ -48,21 +48,21 @@ services:
         condition: service_started
 
   db:
-    image: postgres:17-alpine
+    image: postgres:19-alpine
     environment:
-      POSTGRES_USER: laravel
-      POSTGRES_PASSWORD: development-password
-      POSTGRES_DB: laravel
+      POSTGRES_USER: ${DB_USERNAME:?Set DB_USERNAME in .env}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      POSTGRES_DB: ${DB_DATABASE:?Set DB_DATABASE in .env}
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U laravel -d laravel"]
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
       interval: 5s
       timeout: 5s
       retries: 5
 
   cache:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:9-alpine
 
 volumes:
   laravel-data:
@@ -71,15 +71,30 @@ volumes:
   pgdata:
 ```
 
-Generate a unique application key in a new Compose project directory:
+### Compose environment
 
-```bash
-printf 'APP_KEY=base64:%s\n' "$(openssl rand -base64 32)" > .env
+Create or update `.env` beside `compose.yml`. Compose uses these values to initialise PostgreSQL and build the application's `DATABASE_URL`.
+
+```dotenv
+DB_USERNAME=laravel
+DB_PASSWORD=replace_with_a_random_hex_password
+DB_DATABASE=laravel
 ```
 
-Keep this key consistent across container restarts and do not commit it to source control. The database password above is an example for local development only.
+Replace the password placeholder with the output of `openssl rand -hex 32`. Use URL-safe characters for all three values because Compose inserts them directly into the connection URL.
 
-Start the environment:
+If `.env` does not already contain `APP_KEY`, append a new key once.
+
+```bash
+printf '\nAPP_KEY=base64:%s\n' "$(openssl rand -base64 32)" >> .env
+```
+
+Keep the same application key across restarts and exclude `.env` from version control.
+
+> **Existing databases**  
+> PostgreSQL applies the initial database settings only to an empty data directory. If you have a PostgreSQL 17 volume, back it up and migrate the data before switching to PostgreSQL 19. The new example mounts `pgdata` at `/var/lib/postgresql`.
+
+### Start the environment
 
 ```bash
 docker compose up -d
@@ -124,7 +139,7 @@ Custom commands other than the default bare `laravel` are executed in the applic
 | `APP_URL` | `http://localhost:8000` | Browser-facing application URL. |
 | `SERVER_HOST` | `0.0.0.0` | Listening address; set by the default startup script. |
 | `SERVER_PORT` | `8000` | Application HTTP port. |
-| `DATABASE_URL` | `postgres://user:password@db:5432/laravel` | PostgreSQL connection URL. |
+| `DATABASE_URL` | `postgres://${DB_USERNAME}:${DB_PASSWORD}@db:5432/${DB_DATABASE}` | PostgreSQL connection URL. |
 | `REDIS_URL` | `redis://cache:6379` | Redis-compatible service connection URL. |
 
 ### Exposed ports
